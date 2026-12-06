@@ -50,9 +50,16 @@ impl Display {
         // Identify device type based on product name. E.g.:
         // AK400 -> AK400 DIGITAL
         // A400  -> AK400 DIGITAL SE
+        // Some "A400" units still declare report ID 16 and need the regular protocol,
+        // so the report descriptor decides in that case.
         let prod_name = device.get_product_string().unwrap().unwrap();
         if !prod_name.starts_with("AK") {
-            self.se_mode = true;
+            let mut descriptor = [0u8; 4096];
+            let uses_report_id = match device.get_report_descriptor(&mut descriptor) {
+                Ok(len) => has_report_id(&descriptor[..len], 16),
+                Err(_) => false,
+            };
+            self.se_mode = !uses_report_id;
         }
 
         // Display warning if a required module is missing
@@ -146,5 +153,59 @@ impl Display {
             data.copy_within(1.., 0);
         }
         device.write(&data).unwrap();
+    }
+}
+
+/// Checks if the HID report descriptor declares the given report ID.
+fn has_report_id(descriptor: &[u8], id: u8) -> bool {
+    let mut i = 0;
+    while i < descriptor.len() {
+        let prefix = descriptor[i];
+        // Long item: 0xFE, data size, long tag, data
+        if prefix == 0xFE {
+            let size = *descriptor.get(i + 1).unwrap_or(&0) as usize;
+            i += 3 + size;
+            continue;
+        }
+        // Short item: the lowest 2 bits encode the data size (0, 1, 2 or 4 bytes)
+        let size = [0, 1, 2, 4][(prefix & 0b11) as usize];
+        // Report ID is a global item with tag 0x84
+        if prefix & 0xFC == 0x84 && size == 1 && descriptor.get(i + 1) == Some(&id) {
+            return true;
+        }
+        i += 1 + size;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_report_id;
+
+    /// Report descriptor of an "A400-DIGITAL" unit that needs the regular protocol (issue #119).
+    const A400_DESCRIPTOR: &str = concat!(
+        "06ff000901a10185020902150025017508953fb18285020902918285030903150025017508953fb18285030903918285",
+        "040904150025017508953fb18285040904918285050905150025017501818209057501b1827507818385057507b18385",
+        "10090615002600ff7508953f91028510090715002600ff7508953f8182c0",
+    );
+
+    fn decode(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn finds_report_id_16() {
+        assert!(has_report_id(&decode(A400_DESCRIPTOR), 16));
+    }
+
+    #[test]
+    fn ignores_missing_report_id() {
+        assert!(!has_report_id(&decode(A400_DESCRIPTOR), 1));
+        // Same bytes as a Report ID item, but inside the data of another item
+        assert!(!has_report_id(&[0x26, 0x85, 0x10], 16));
+        assert!(!has_report_id(&[], 16));
     }
 }
